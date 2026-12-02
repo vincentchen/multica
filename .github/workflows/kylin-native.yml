@@ -1,0 +1,275 @@
+name: Kylin Native Package
+
+# 每天 11:00 Asia/Shanghai（03:00 UTC）检查上游最新稳定 tag：
+#   1. 取 multica-ai/multica 的最新 vX.Y.Z tag，缺失时同步到本 fork
+#   2. 若该 tag 还没有本工作流的产物，则构建 x86_64 / aarch64 原生包
+#   3. 发布到本 fork 的 GitHub Release（tar.gz + sha256）
+#
+# 手动运行时可指定 tag 或勾选 force 重建。
+
+on:
+  schedule:
+    # GitHub cron 使用 UTC；中国无夏令时，03:00 UTC = 11:00 CST。
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "上游 tag（留空 = 最新稳定 tag），例如 v0.14.0"
+        required: false
+        type: string
+      force:
+        description: "已有产物也重新构建并覆盖 Release 资产"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kylin-native-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: multica-ai/multica
+  UPSTREAM_URL: https://github.com/multica-ai/multica.git
+
+jobs:
+  sync:
+    name: Sync upstream tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+    steps:
+      - name: Pick latest tag, sync it, and check existing assets
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          tag="$INPUT_TAG"
+          if [ -n "$tag" ] && ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid tag '$tag'"
+            exit 1
+          fi
+
+          if [ -z "$tag" ]; then
+            tag=$(git ls-remote --tags --refs "$UPSTREAM_URL" \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n1)
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::no stable upstream tag found"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Upstream tag: $tag"
+
+          # Create the tag in this fork if it is missing. The upstream tag may
+          # be annotated, and a shallow fetch cannot be pushed; create a
+          # lightweight ref at the peeled commit through the API instead.
+          # GITHUB_TOKEN events do not fan out to other workflows, so the
+          # upstream tag-release workflow does not run here.
+          exists=$(git ls-remote --tags --refs \
+            "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag" | wc -l)
+          if [ "$exists" -eq 0 ]; then
+            refs=$(git ls-remote "$UPSTREAM_URL" "refs/tags/$tag" "refs/tags/$tag^{}")
+            sha=$(awk '$2 ~ /\^\{\}$/ {print $1}' <<<"$refs" | head -n1)
+            if [ -z "$sha" ]; then
+              sha=$(awk '{print $1}' <<<"$refs" | head -n1)
+            fi
+            if [ -z "$sha" ]; then
+              echo "::error::cannot resolve $tag on $UPSTREAM_REPO"
+              exit 1
+            fi
+            if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                 -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null 2>&1; then
+              echo "Synced $tag ($sha) to ${GITHUB_REPOSITORY}"
+            else
+              # The fork may not have the tag's commit objects yet (its default
+              # branch can lag behind upstream). Fast-forward it and retry;
+              # if the branch has local commits this fails harmlessly and the
+              # release below still creates its tag from the default branch.
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+                -f branch=main >/dev/null 2>&1 || true
+              if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                   -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null 2>&1; then
+                echo "Synced $tag ($sha) to ${GITHUB_REPOSITORY}"
+              else
+                echo "::warning::could not create tag $tag in ${GITHUB_REPOSITORY}; the release will create it from the default branch"
+              fi
+            fi
+          else
+            echo "$tag already exists in ${GITHUB_REPOSITORY}"
+          fi
+
+          # Build unless both architecture archives are already published.
+          should_build=true
+          if [ "$INPUT_FORCE" = "true" ]; then
+            echo "Force rebuild requested"
+          elif [ -n "$INPUT_TAG" ]; then
+            echo "Explicit tag requested"
+          else
+            assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" \
+              --jq '.assets[].name' 2>/dev/null || true)
+            has_x86=false
+            has_arm=false
+            grep -q 'linux-x86_64\.tar\.gz$' <<<"$assets" && has_x86=true
+            grep -q 'linux-aarch64\.tar\.gz$' <<<"$assets" && has_arm=true
+            if [ "$has_x86" = true ] && [ "$has_arm" = true ]; then
+              should_build=false
+              echo "Release $tag already has both archives; nothing to do."
+            fi
+          fi
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          # GitHub-hosted arm64 runner (public repositories).
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      ARCH: ${{ matrix.arch }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      VERSION: ${{ needs.sync.outputs.tag }}
+      REPO_ROOT: ${{ github.workspace }}/src
+      OUT: ${{ github.workspace }}/dist
+      WORK: /tmp/multica-kylin-build
+      # Release assets are public; do not bake a JWT_SECRET into them.
+      # scripts/10-init.sh generates a per-deployment secret on first start.
+      GENERATE_JWT: "0"
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: Checkout upstream source at ${{ needs.sync.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          # Build from upstream, so a lagging fork never blocks a build.
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.sync.outputs.tag }}
+          path: src
+          fetch-depth: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "~1.27.4"
+          check-latest: true
+          cache-dependency-path: src/server/go.sum
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+
+      - name: Show toolchain
+        run: |
+          go version
+          node -v
+          pnpm -v
+
+      - name: Build and package
+        run: bash ci/deploy/kylin-native/build.sh
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: kylin-native-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [sync, build]
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # No checkout in this job; GH_REPO tells gh which repository to use
+      # instead of resolving it from the (missing) local git repository.
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.sync.outputs.tag }}
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kylin-native-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify and combine checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub release
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Multica 原生服务端包，基于上游 [${TAG}](https://github.com/multica-ai/multica/releases/tag/${TAG})。
+
+          包内自带 PostgreSQL 17、Node 22、Go 静态二进制与 Next.js standalone 前端，解压即跑，不依赖 Docker、系统 PostgreSQL 或 apt/yum。
+
+          | 架构 | 适用 |
+          | --- | --- |
+          | x86_64 | 麒麟桌面 V10 SP1 / 高级服务器 V10 SP1（x86_64） |
+          | aarch64 | 麒麟 V10 飞腾 / 鲲鹏 |
+
+          快速开始（不要用 root 运行 PostgreSQL；首次 init 会自动生成该部署专用的 JWT_SECRET）：
+
+          \`\`\`bash
+          tar xzf multica-native-${TAG}-linux-<arch>.tar.gz
+          cd multica-native
+          ./scripts/00-check.sh
+          ./scripts/10-init.sh
+          ./scripts/20-start.sh
+          curl http://127.0.0.1:8080/readyz
+          \`\`\`
+
+          详细说明见包内 README.md。校验：\`sha256sum -c SHA256SUMS\`。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" \
+              dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS \
+              --title "Multica Kylin native $TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+
+      - name: Show release assets
+        run: gh release view "$TAG" --json assets --jq '.assets[].name'
