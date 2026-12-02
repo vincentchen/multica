@@ -214,6 +214,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      # No checkout in this job; GH_REPO tells gh which repository to use
+      # instead of resolving it from the (missing) local git repository.
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.sync.outputs.tag }}
     steps:
       - name: Download packages

@@ -8,7 +8,7 @@ PostgreSQL 17、Node 22、Go 静态二进制和预编译前端。
 ```
 multica-native/
 ├── bin/            server · migrate · multica（Go 静态二进制）
-├── pg/             便携 PostgreSQL 17（bin/lib/share，只含 pgcrypto/pg_trgm）
+├── pg/             便携 PostgreSQL 17（bin/lib/share，含 pgcrypto/pg_trgm）
 ├── node/           便携 Node 22
 ├── web/            Next.js standalone（web/apps/web/server.js）
 ├── migrations/     数据库迁移
@@ -143,7 +143,7 @@ Go 与 PostgreSQL 由打包脚本按架构重新下载/编译；见仓库
 
 ```bash
 cat VERSION
-sha256sum -c ../multica-native-<tag>-linux-<arch>.tar.gz.sha256
-file bin/server                 # statically linked
+cd .. && sha256sum -c multica-native-<tag>-linux-<arch>.tar.gz.sha256
+cd multica-native && file bin/server    # statically linked
 curl -s http://127.0.0.1:8080/readyz
 ```
