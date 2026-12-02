@@ -88,9 +88,23 @@ jobs:
               echo "::error::cannot resolve $tag on $UPSTREAM_REPO"
               exit 1
             fi
-            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null
-            echo "Synced $tag ($sha) to ${GITHUB_REPOSITORY}"
+            if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                 -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null 2>&1; then
+              echo "Synced $tag ($sha) to ${GITHUB_REPOSITORY}"
+            else
+              # The fork may not have the tag's commit objects yet (its default
+              # branch can lag behind upstream). Fast-forward it and retry;
+              # if the branch has local commits this fails harmlessly and the
+              # release below still creates its tag from the default branch.
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+                -f branch=main >/dev/null 2>&1 || true
+              if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                   -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null 2>&1; then
+                echo "Synced $tag ($sha) to ${GITHUB_REPOSITORY}"
+              else
+                echo "::warning::could not create tag $tag in ${GITHUB_REPOSITORY}; the release will create it from the default branch"
+              fi
+            fi
           else
             echo "$tag already exists in ${GITHUB_REPOSITORY}"
           fi
@@ -129,13 +143,14 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     env:
       ARCH: ${{ matrix.arch }}
       TAG: ${{ needs.sync.outputs.tag }}
       VERSION: ${{ needs.sync.outputs.tag }}
       REPO_ROOT: ${{ github.workspace }}/src
       OUT: ${{ github.workspace }}/dist
-      WORK: ${{ runner.temp }}/multica-kylin-build
+      WORK: /tmp/multica-kylin-build
       # Release assets are public; do not bake a JWT_SECRET into them.
       # scripts/10-init.sh generates a per-deployment secret on first start.
       GENERATE_JWT: "0"
@@ -148,7 +163,8 @@ jobs:
       - name: Checkout upstream source at ${{ needs.sync.outputs.tag }}
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository }}
+          # Build from upstream, so a lagging fork never blocks a build.
+          repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ needs.sync.outputs.tag }}
           path: src
           fetch-depth: 1
@@ -200,11 +216,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.sync.outputs.tag }}
     steps:
-      - name: Checkout release notes
-        uses: actions/checkout@v4
-        with:
-          path: ci
-
       - name: Download packages
         uses: actions/download-artifact@v4
         with:
