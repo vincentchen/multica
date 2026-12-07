@@ -259,7 +259,11 @@ jobs:
           set -euo pipefail
           cat > release-notes.md <<EOF
           Multica 原生服务端包，基于上游 [${TAG}](https://github.com/multica-ai/multica/releases/tag/${TAG})。
-          $(if [ "${SOURCE_REPO}" = "${GITHUB_REPOSITORY}" ]; then printf '\n包含本 fork 在 `main` 上的额外修复（迁移目录与数据库端口校验）。\n'; fi)
+          EOF
+          if [ "${SOURCE_REPO}" = "${GITHUB_REPOSITORY}" ]; then
+            printf '\n包含本 fork 在 `main` 上的额外修复（迁移目录与数据库端口校验）。\n' >> release-notes.md
+          fi
+          cat >> release-notes.md <<EOF
 
           包内自带 PostgreSQL 17、Node 22、Go 静态二进制与 Next.js standalone 前端，解压即跑，不依赖 Docker、系统 PostgreSQL 或 apt/yum。
 
