@@ -6,6 +6,7 @@ set -euo pipefail
 . "$(dirname "$0")/_common.sh"
 ensure_jwt
 load_env
+assert_dsn_port
 require_non_root
 
 [ -s "$PGDATA/PG_VERSION" ] || die "$PGDATA is not initialized; run scripts/10-init.sh first"
@@ -16,10 +17,17 @@ require_non_root
 mkdir -p "$LOG_DIR" "$RUN_DIR"
 
 if pg_running; then
-  info "PostgreSQL already running"
+  running_port=$(pg_running_port || true)
+  if [ -n "$running_port" ] && [ "$running_port" != "$PG_PORT" ]; then
+    die "PostgreSQL is already running on port $running_port but PG_PORT=$PG_PORT (this data directory came from an older package); run scripts/30-stop.sh, then scripts/20-start.sh again"
+  fi
+  info "PostgreSQL already running on 127.0.0.1:$PG_PORT"
 else
+  sync_pg_conf_port
   info "starting PostgreSQL on 127.0.0.1:$PG_PORT"
-  "$PG_BIN/pg_ctl" -D "$PGDATA" -l "$LOG_DIR/postgres.log" -w -t 60 start >/dev/null
+  # -p is explicit on purpose: a postgresql.conf carried over from an older
+  # package may still say 5432, and DATABASE_URL points at PG_PORT.
+  "$PG_BIN/pg_ctl" -D "$PGDATA" -l "$LOG_DIR/postgres.log" -o "-p $PG_PORT" -w -t 60 start >/dev/null
 fi
 
 info "applying database migrations"

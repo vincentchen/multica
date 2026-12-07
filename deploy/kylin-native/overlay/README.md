@@ -107,6 +107,16 @@ tar -xzf backups/multica-backup-YYYYmmdd-HHMMSS.tar.gz -C /opt/multica
 `scripts/`。升级前先 `50-backup.sh`，启动时 `migrate up` 会自动补齐迁移，
 `/readyz` 返回 `migrations: ok` 即完成。
 
+`migrations/` 必须和 `bin/` 来自同一个 release。0.14.1 的 `bin/migrate` 在连库
+之前就会拒绝 0.14.0 的 696 个迁移（`migrations directory is from an older
+release`），`bin/server` 也会拒绝落后于二进制的 schema —— 所以「只换 bin 不换
+migrations」现在会立刻失败并说明原因，而不是等到缺表时才崩。
+
+`DATABASE_URL` 必须写显式端口（`127.0.0.1:54329`）。省略端口时 libpq 会默认
+5432，可能迁移到系统 PostgreSQL；`10-init.sh` / `20-start.sh` 会先校验并直接
+报错。从旧包升级上来的数据目录即使 `postgresql.conf` 还写着 5432，
+`20-start.sh` 也会用 `-p $PG_PORT` 启动并把它改正。
+
 不要跨大版本直接降级：迁移没有自动回滚，回退只能恢复 pgdata。
 
 ## ARM（飞腾 / 鲲鹏）包

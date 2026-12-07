@@ -6,6 +6,7 @@ set -euo pipefail
 . "$(dirname "$0")/_common.sh"
 ensure_jwt
 load_env
+assert_dsn_port
 require_non_root
 
 [ -x "$PG_BIN/initdb" ] || die "missing $PG_BIN/initdb"
@@ -21,6 +22,7 @@ mkdir -p "$DATA_DIR" "$LOG_DIR" "$RUN_DIR" "$ROOT/backups"
 chmod 0755 "$DATA_DIR" "$LOG_DIR" "$RUN_DIR" "$ROOT/backups"
 
 if [ -s "$PGDATA/PG_VERSION" ]; then
+  sync_pg_conf_port
   info "PostgreSQL is already initialized at $PGDATA"
   exit 0
 fi

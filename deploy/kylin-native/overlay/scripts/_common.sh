@@ -82,6 +82,42 @@ pg_running() {
   "$PG_BIN/pg_ctl" -D "$PGDATA" status >/dev/null 2>&1
 }
 
+# pg_running_port prints the port of the running postmaster. postmaster.pid
+# line 4 is the port; line 1 is the pid.
+pg_running_port() {
+  [ -f "$PGDATA/postmaster.pid" ] || return 1
+  sed -n '4p' "$PGDATA/postmaster.pid" 2>/dev/null | tr -d '[:space:]'
+}
+
+# Keep postgresql.conf in step with PG_PORT. A data directory created by an
+# older package (which passed -p on the pg_ctl command line) can still say
+# 5432 here, and pg_ctl without -p would then start on 5432 while
+# DATABASE_URL still points at PG_PORT.
+sync_pg_conf_port() {
+  local conf="$PGDATA/postgresql.conf"
+  [ -f "$conf" ] || return 0
+  grep -q "^port = $PG_PORT$" "$conf" && return 0
+  if grep -q '^port = ' "$conf"; then
+    sed -i "s/^port = .*/port = $PG_PORT/" "$conf"
+  else
+    printf '\nport = %s\n' "$PG_PORT" >>"$conf"
+  fi
+  info "postgresql.conf: port set to $PG_PORT"
+}
+
+# libpq silently defaults to 5432 when the DSN has no port, so a DATABASE_URL
+# that lost its port migrates the system PostgreSQL instead of the packaged
+# one. Fail before touching anything.
+assert_dsn_port() {
+  [ -n "${DATABASE_URL:-}" ] || die "DATABASE_URL is not set in conf/multica.env"
+  local port
+  port=$(printf '%s\n' "$DATABASE_URL" | sed -n 's#^[^:]*://[^/]*:\([0-9][0-9]*\)/.*#\1#p')
+  if [ -z "$port" ]; then
+    die "DATABASE_URL has no explicit port, so libpq would default to 5432 instead of the packaged PostgreSQL on $PG_PORT; write 127.0.0.1:$PG_PORT in conf/multica.env"
+  fi
+  [ "$port" = "$PG_PORT" ] || die "DATABASE_URL points at port $port but the packaged PostgreSQL runs on PG_PORT=$PG_PORT; fix conf/multica.env before starting"
+}
+
 pid_of() {
   local file=$1
   [ -f "$file" ] || return 1
