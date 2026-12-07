@@ -98,3 +98,6 @@ func ExtractVersion(filename string) string {
 	base = strings.TrimSuffix(base, ".down.sql")
 	return base
 }
+
+//go:generate go run ./gen
+

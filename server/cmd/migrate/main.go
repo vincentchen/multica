@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -904,6 +905,22 @@ func main() {
 		dbURL = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
 	}
 
+	// Refuse a migrations directory that predates this binary, before opening a
+	// connection: applying it would report success and leave the schema short of
+	// what the server needs, and the failure would then surface much later as a
+	// missing table, far from the real cause.
+	if direction == "up" {
+		if files, err := migrations.Files("up"); err == nil {
+			if missing := migrations.CompareExpected(versionsOf(files)); len(missing) > 0 {
+				slog.Error(fmt.Sprintf(
+					"migrations directory is from an older release: it has %d migration(s), this binary expects %d (first missing: %s); "+
+						"use the migrations/ directory that ships with this release",
+					len(files), len(migrations.Expected()), previewVersions(missing)))
+				os.Exit(1)
+			}
+		}
+	}
+
 	startupSettings := dbstartup.SettingsFromEnv()
 	poolConfig, err := dbstartup.ParsePoolConfig(dbURL, startupSettings.ConnectTimeout)
 	if err != nil {
@@ -923,6 +940,13 @@ func main() {
 		slog.Error("failed to find migration files", "error", err)
 		os.Exit(1)
 	}
+	// Print the resolved directory and the target database: a migrations/
+	// directory left over from an older release is otherwise invisible, and the
+	// run silently migrates a schema that the new binary does not expect.
+	if dir, err := migrations.ResolveDir(); err == nil {
+		slog.Info("migrations", "dir", dir, "files", len(files), "newest", newestVersion(files))
+	}
+	slog.Info("database target", "dsn", dbstartup.DescribeTarget(dbURL))
 
 	options := runOptions{
 		Direction:  direction,
@@ -971,7 +995,96 @@ func main() {
 		os.Exit(1)
 	}
 
+	// A run can "succeed" while leaving the database behind the release: the
+	// migrations/ directory on disk decides what gets applied, so a directory
+	// left over from an older release silently caps the schema. Compare the
+	// ledger with the files that were actually available and name the problem
+	// here rather than letting the server fail later on a missing table.
+	if err := checkLedgerCoversDisk(startupCtx, pool, options); err != nil {
+		slog.Error(err.Error())
+		os.Exit(1)
+	}
+
 	fmt.Println("Done.")
+}
+
+// checkLedgerCoversDisk reports versions recorded in schema_migrations that the
+// resolved migrations directory does not contain. That means the directory is
+// older than the database (or older than the binary), which is exactly the
+// state that leaves the server refusing to start.
+func checkLedgerCoversDisk(ctx context.Context, pool *pgxpool.Pool, opts runOptions) error {
+	table := opts.SchemaMigrationsTable
+	if table == "" {
+		table = defaultSchemaMigrationsTable
+	}
+	ident := pgx.Identifier{table}.Sanitize()
+
+	rows, err := pool.Query(ctx, fmt.Sprintf(`SELECT version FROM %s`, ident))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+			return nil // nothing applied yet; nothing to compare against
+		}
+		return fmt.Errorf("verify migration ledger: %w", err)
+	}
+	defer rows.Close()
+
+	onDisk := make(map[string]struct{}, len(opts.Files))
+	for _, f := range opts.Files {
+		onDisk[migrations.ExtractVersion(f)] = struct{}{}
+	}
+
+	var orphans []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return fmt.Errorf("verify migration ledger: %w", err)
+		}
+		if _, ok := onDisk[v]; !ok {
+			orphans = append(orphans, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("verify migration ledger: %w", err)
+	}
+	if len(orphans) > 0 {
+		sort.Strings(orphans)
+		return fmt.Errorf(
+			"migrations directory is older than the database: %d applied version(s) are missing from disk (%s); "+
+				"use the migrations/ directory that ships with the release you are upgrading to",
+			len(orphans), previewVersions(orphans))
+	}
+	return nil
+}
+
+func newestVersion(files []string) string {
+	if len(files) == 0 {
+		return ""
+	}
+	newest := ""
+	for _, f := range files {
+		if v := migrations.ExtractVersion(f); v > newest {
+			newest = v
+		}
+	}
+	return newest
+}
+
+// versionsOf maps migration file paths to their version keys.
+func versionsOf(files []string) []string {
+	out := make([]string, len(files))
+	for i, f := range files {
+		out[i] = migrations.ExtractVersion(f)
+	}
+	return out
+}
+
+func previewVersions(versions []string) string {
+	const max = 3
+	if len(versions) <= max {
+		return strings.Join(versions, ", ")
+	}
+	return strings.Join(versions[:max], ", ") + fmt.Sprintf(", … (+%d)", len(versions)-max)
 }
 
 // migrationReportPrefix marks a notice a migration raises on purpose to say

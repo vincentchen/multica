@@ -410,8 +410,15 @@ func main() {
 		os.Exit(1)
 	}
 	stopStartup()
-	slog.Info("connected to database")
+	slog.Info("connected to database", "target", dbstartup.DescribeTarget(dbURL))
 	logPoolConfig("primary", pool)
+
+	// Fail on a schema that is not the one this build expects, before any
+	// handler touches a column a pending migration would have added.
+	if err := checkSchemaCurrent(context.Background(), pool); err != nil {
+		slog.Error("refusing to start: " + err.Error())
+		os.Exit(1)
+	}
 
 	// The replica is an optional capacity optimization, never a startup
 	// dependency. Invalid configuration preserves primary-only behavior. New
