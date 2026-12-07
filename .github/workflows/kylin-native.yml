@@ -41,6 +41,8 @@ jobs:
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
       should_build: ${{ steps.pick.outputs.should_build }}
+      source_repo: ${{ steps.pick.outputs.source_repo }}
+      source_ref: ${{ steps.pick.outputs.source_ref }}
     steps:
       - name: Pick latest tag, sync it, and check existing assets
         id: pick
@@ -109,6 +111,24 @@ jobs:
             echo "$tag already exists in ${GITHUB_REPOSITORY}"
           fi
 
+          # Build from this fork's main when it contains the tag: the fork is
+          # where local fixes live (e.g. the migrations-directory guard), and
+          # a pristine upstream checkout would silently drop them. Fall back
+          # to upstream when main still lags behind the tag, so a stale fork
+          # never blocks a build.
+          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/$tag...main" --jq .status 2>/dev/null || echo unknown)
+          if [ "$compare" = "ahead" ] || [ "$compare" = "identical" ]; then
+            source_repo="$GITHUB_REPOSITORY"
+            source_ref=main
+            echo "Building ${GITHUB_REPOSITORY}@main (contains $tag and local fixes)"
+          else
+            source_repo="$UPSTREAM_REPO"
+            source_ref="$tag"
+            echo "::warning::${GITHUB_REPOSITORY}@main does not contain $tag yet; building pristine upstream $tag without fork fixes"
+          fi
+          echo "source_repo=$source_repo" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$source_ref" >> "$GITHUB_OUTPUT"
+
           # Build unless both architecture archives are already published.
           should_build=true
           if [ "$INPUT_FORCE" = "true" ]; then
@@ -160,12 +180,11 @@ jobs:
         with:
           path: ci
 
-      - name: Checkout upstream source at ${{ needs.sync.outputs.tag }}
+      - name: Checkout source at ${{ needs.sync.outputs.source_ref }}
         uses: actions/checkout@v4
         with:
-          # Build from upstream, so a lagging fork never blocks a build.
-          repository: ${{ env.UPSTREAM_REPO }}
-          ref: ${{ needs.sync.outputs.tag }}
+          repository: ${{ needs.sync.outputs.source_repo }}
+          ref: ${{ needs.sync.outputs.source_ref }}
           path: src
           fetch-depth: 1
 
@@ -218,6 +237,7 @@ jobs:
       # instead of resolving it from the (missing) local git repository.
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.sync.outputs.tag }}
+      SOURCE_REPO: ${{ needs.sync.outputs.source_repo }}
     steps:
       - name: Download packages
         uses: actions/download-artifact@v4
@@ -239,6 +259,7 @@ jobs:
           set -euo pipefail
           cat > release-notes.md <<EOF
           Multica 原生服务端包，基于上游 [${TAG}](https://github.com/multica-ai/multica/releases/tag/${TAG})。
+          $(if [ "${SOURCE_REPO}" = "${GITHUB_REPOSITORY}" ]; then printf '\n包含本 fork 在 `main` 上的额外修复（迁移目录与数据库端口校验）。\n'; fi)
 
           包内自带 PostgreSQL 17、Node 22、Go 静态二进制与 Next.js standalone 前端，解压即跑，不依赖 Docker、系统 PostgreSQL 或 apt/yum。
 
