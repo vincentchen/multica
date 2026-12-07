@@ -103,9 +103,13 @@ tar -xzf backups/multica-backup-YYYYmmdd-HHMMSS.tar.gz -C /opt/multica
 
 ## 升级
 
-升级只替换三样：`bin/`、`migrations/`、`web/`；保留 `conf/`、`data/`、
-`scripts/`。升级前先 `50-backup.sh`，启动时 `migrate up` 会自动补齐迁移，
+升级替换 `bin/`、`migrations/`、`web/`、`scripts/` 四样；只保留 `conf/` 和
+`data/`。升级前先 `50-backup.sh`，启动时 `migrate up` 会自动补齐迁移，
 `/readyz` 返回 `migrations: ok` 即完成。
+
+`scripts/` 也要换：旧包的 `20-start.sh` 调用 `pg_ctl` 时不带 `-p`，会按旧数据
+目录里的 `postgresql.conf`（5432）启动，而 `DATABASE_URL` 指向 54329 —— 新版
+脚本显式传 `-p $PG_PORT` 并修正 conf，换包时请不要保留旧脚本。
 
 `migrations/` 必须和 `bin/` 来自同一个 release。0.14.1 的 `bin/migrate` 在连库
 之前就会拒绝 0.14.0 的 696 个迁移（`migrations directory is from an older
